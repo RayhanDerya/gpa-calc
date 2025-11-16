@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>University GPA Calculator & Strategy Tool</title>
+<!-- Load Tailwind CSS (DIPERBAIKI) -->
+<script src="https://cdn.tailwindcss.com"></script>
+<!-- Configure Tailwind to use the Inter font (DIPERBAIKI) -->
+<style>
+@import url('https://www.google.com/search?q=https://fonts.googleapis.com/css2%3Ffamily%3DInter:wght%40100..900%26display%3Dswap');
+body {
+font-family: 'Inter', sans-serif;
+background-color: #f7f9fb;
+}
+/* Custom spinner style */
+.spinner {
+border: 4px solid rgba(255, 255, 255, 0.3);
+border-top: 4px solid white;
+border-radius: 50%;
+width: 16px;
+height: 16px;
+animation: spin 1s linear infinite;
+}
+@keyframes spin {
+0% { transform: rotate(0deg); }
+100% { transform: rotate(360deg); }
+}
+</style>
+
+<script type="module">
+    // --- Firebase Imports ---
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, collection, onSnapshot, addDoc, deleteDoc, doc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // --- Global Variables ---
+    let app, db, auth, userId = null;
+    let courses = []; // Data synchronized with Firestore
+    const apiKey = ""; // API key will be provided by the runtime environment (Kosong jika berjalan lokal)
+    const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    // GPA point mapping for standard US 4.0 scale
+    const gradePointsMap = {
+        'A+': 4.0, 'A': 4.0, 'A-': 3.7,
+        'B+': 3.3, 'B': 3.0, 'B-': 2.7,
+        'C+': 2.3, 'C': 2.0, 'C-': 1.7,
+        'D+': 1.3, 'D': 1.0, 'F': 0.0
+    };
+    
+    /**
+     * Converts a letter grade to its corresponding GPA point value.
+     * @param {string} grade - The letter grade (e.g., 'A', 'B+').
+     * @returns {number} The GPA point value.
+     */
+    function getPoints(grade) {
+        const points = gradePointsMap[grade.toUpperCase()];
+        return points !== undefined ? points : 0.0;
+    }
+
+    /**
+     * Calculates the overall GPA based on the current list of courses.
+     */
+    window.calculateGPA = function() {
+        let totalGradePoints = 0;
+        let totalCredits = 0;
+
+        courses.forEach(course => {
+            const credits = parseFloat(course.credits);
+            const points = getPoints(course.grade);
+
+            if (!isNaN(credits) && credits > 0) {
+                totalGradePoints += points * credits;
+                totalCredits += credits;
+            }
+        });
+
+        const gpa = totalCredits > 0 ? (totalGradePoints / totalCredits) : 0.0;
+        
+        // Update the display elements
+        document.getElementById('total-gpa').textContent = gpa.toFixed(2);
+        document.getElementById('total-credits').textContent = totalCredits.toFixed(1);
+
+        // Update the class of the GPA display based on value
+        const gpaElement = document.getElementById('total-gpa-card');
+        gpaElement.classList.remove('bg-red-100', 'bg-yellow-100', 'bg-green-100', 'bg-gray-100');
+        gpaElement.classList.add(
+            totalCredits === 0 ? 'bg-gray-100' :
+            gpa >= 3.5 ? 'bg-green-100' : 
+            gpa >= 2.5 ? 'bg-yellow-100' : 
+            'bg-red-100'
+        );
+    }
+
+    /**
+     * Renders the current list of courses to the table.
+     */
+    window.renderCourses = function() {
+        const tableBody = document.getElementById('course-list');
+        tableBody.innerHTML = ''; // Clear existing rows
+
+        if (courses.length === 0) {
+            tableBody.innerHTML = `
+                <tr>
+                    <td colspan="6" class="px-6 py-4 text-center text-gray-500 italic">
+                        Belum ada kursus yang ditambahkan. Data Anda akan disimpan secara otomatis (jika konfigurasi database tersedia).
+                    </td>
+                </tr>
+            `;
+        }
+
+        courses.forEach(course => {
+            const points = getPoints(course.grade);
+            const totalPoints = (points * parseFloat(course.credits)).toFixed(2);
+            
+            const row = document.createElement('tr');
+            row.className = 'border-b hover:bg-gray-50';
+            row.innerHTML = `
+                <td class="px-6 py-3 font-medium text-gray-900">${course.name}</td>
+                <td class="px-6 py-3 text-center">${course.credits}</td>
+                <td class="px-6 py-3 text-center font-semibold ${points >= 3.0 ? 'text-green-600' : points > 0 ? 'text-yellow-600' : 'text-red-600'}">${course.grade.toUpperCase()}</td>
+                <td class="px-6 py-3 text-center">${points.toFixed(2)}</td>
+                <td class="px-6 py-3 text-center text-gray-600">${totalPoints}</td>
+                <td class="px-6 py-3 text-right">
+                    <button onclick="deleteCourse('${course.id}')" class="text-red-500 hover:text-red-700 p-2 rounded-full transition duration-150">
+                        <!-- Trash Icon -->
+                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5">
+                            <path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
+                        </svg>
+                    </button>
+                </td>
+            `;
+            tableBody.appendChild(row);
+        });
+        calculateGPA();
+    }
+
+    // --- Firestore and Database Logic ---
+
+    function getCollectionRef() {
+        if (!db || !userId) return null;
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        // Private data path for the current user
+        return collection(db, `artifacts/${appId}/users/${userId}/gpa-courses`);
+    }
+
+    function listenForCourses() {
+        const coursesRef = getCollectionRef();
+        if (!coursesRef) return;
+
+        onSnapshot(coursesRef, (snapshot) => {
+            courses = snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data()
+            }));
+            // Sort by timestamp (most recent added first)
+            courses.sort((a, b) => b.timestamp - a.timestamp);
+            renderCourses();
+        }, (error) => {
+            console.error("Error fetching courses:", error);
+            showMessageBox("Gagal memuat kursus dari database. Coba muat ulang.", 'error');
+        });
+    }
+
+    /**
+     * Adds a new course to the list (and saves to Firestore).
+     */
+    window.addCourse = async function() {
+        const nameInput = document.getElementById('course-name');
+        const creditsInput = document.getElementById('course-credits');
+        const gradeInput = document.getElementById('course-grade');
+
+        const name = nameInput.value.trim();
+        const credits = parseFloat(creditsInput.value);
+        const grade = gradeInput.value.toUpperCase().trim();
+
+        if (!name || isNaN(credits) || credits <= 0 || !gradePointsMap[grade]) {
+            showMessageBox("Harap pastikan semua bidang valid: Nama Kursus terisi, Kredit adalah angka positif, dan Nilai adalah nilai huruf yang valid (A+ hingga F).", 'error');
+            return;
+        }
+
+        if (!db || !userId) {
+            // If database is not ready (due to missing config), add locally for temporary display
+            courses.push({ id: Date.now().toString(), name, credits, grade, timestamp: Date.now() });
+            renderCourses();
+            nameInput.value = '';
+            creditsInput.value = '';
+            gradeInput.value = 'A';
+            showMessageBox("Kursus ditambahkan secara lokal. Data tidak akan tersimpan.", 'info');
+            return;
+        }
+
+        try {
+            const newCourse = { name, credits, grade, timestamp: Date.now() };
+            await addDoc(getCollectionRef(), newCourse);
+            
+            // Clear inputs after successful addition
+            nameInput.value = '';
+            creditsInput.value = '';
+            gradeInput.value = 'A'; // Reset to default
+
+            showMessageBox(`'${name}' berhasil disimpan ke database!`, 'success');
+        } catch (error) {
+            console.error("Error adding course:", error);
+            showMessageBox("Gagal menyimpan kursus ke database.", 'error');
+        }
+    }
+
+    /**
+     * Deletes a course by its Firestore ID.
+     * @param {string} id - The Firestore document ID of the course.
+     */
+    window.deleteCourse = async function(id) {
+        const course = courses.find(c => c.id === id);
+        if (!course) return;
+
+        if (!db || !userId) {
+             // If database is not ready, delete locally
+            courses = courses.filter(c => c.id !== id);
+            renderCourses();
+            showMessageBox(`'${course.name}' telah dihapus secara lokal.`, 'info');
+            return;
+        }
+
+        try {
+            const courseRef = doc(getCollectionRef(), id);
+            await deleteDoc(courseRef);
+            showMessageBox(`'${course.name}' telah dihapus dari database.`, 'info');
+        } catch (error) {
+            console.error("Error deleting course:", error);
+            showMessageBox("Gagal menghapus kursus dari database.", 'error');
+        }
+    }
+
+    /**
+     * Clears all courses from the list (deletes from Firestore).
+     */
+    window.clearAll = function() {
+        if (courses.length === 0) {
+            showMessageBox("Daftar sudah kosong.", 'info');
+            return;
+        }
+        
+        showConfirmationModal("Anda yakin ingin menghapus SEMUA kursus? Tindakan ini tidak dapat dibatalkan.", async () => {
+            if (!db || !userId) {
+                courses = [];
+                renderCourses();
+                showMessageBox("Semua kursus telah dihapus secara lokal.", 'success');
+                return;
+            }
+            await clearAllConfirmed();
+        });
+    }
+
+    async function clearAllConfirmed() {
+        if (!db || !userId) return; // Should not happen if checked above
+
+        const deletePromises = courses.map(course => {
+            const courseRef = doc(getCollectionRef(), course.id);
+            return deleteDoc(courseRef);
+        });
+
+        try {
+            await Promise.all(deletePromises);
+            showMessageBox("Semua kursus telah dihapus dari database.", 'success');
+        } catch (error) {
+            console.error("Error clearing all courses:", error);
+            showMessageBox("Gagal menghapus semua kursus dari database.", 'error');
+        }
+    }
+
+    // --- Gemini API Strategy Feature ---
+
+    /**
+     * Calls the Gemini API to generate an academic strategy based on current grades.
+     */
+    window.generateAnalysis = async function() {
+        const analysisContainer = document.getElementById('analysis-output');
+        const analysisBtn = document.getElementById('analysis-btn');
+        analysisContainer.innerHTML = ''; // Clear previous analysis
+        
+        if (courses.length === 0) {
+            analysisContainer.innerHTML = '<p class="text-gray-500 italic p-4">Harap tambahkan beberapa kursus terlebih dahulu untuk menghasilkan analisis.</p>';
+            return;
+        }
+        
+        // Periksa Kunci API sebelum mencoba memanggil API Gemini
+        if (apiKey === "") {
+            analysisContainer.innerHTML = '<div class="p-4 bg-red-100 rounded-xl border border-red-300 text-red-800 font-medium">❌ Fitur Analisis AI dinonaktifkan di lingkungan lokal. Harap perbarui variabel `apiKey` di kode sumber dengan Kunci API Gemini Anda agar fitur ini berfungsi.</div>';
+            analysisBtn.disabled = false;
+            analysisBtn.innerHTML = '✨ Analisis & Strategi IPK';
+            return;
+        }
+
+        // Show loading state
+        analysisBtn.disabled = true;
+        analysisBtn.innerHTML = '<span class="spinner mr-2"></span> Menghasilkan Analisis...';
+        analysisContainer.innerHTML = '<p class="text-blue-600 italic p-4">Menganalisis catatan akademik Anda...</p>';
+        
+        const currentGPA = document.getElementById('total-gpa').textContent;
+        const currentCredits = document.getElementById('total-credits').textContent;
+
+        // Format course data for the prompt
+        const courseListText = courses.map(c => 
+            `\n- ${c.name} (${c.credits} credits): Grade ${c.grade}`
+        ).join('');
+
+        const systemPrompt = "You are a friendly and encouraging Academic Advisor. Your goal is to analyze the student's performance, offer concise, actionable study strategies, and provide a single, ambitious but achievable GPA target for the next semester. Format your response clearly using markdown.";
+
+        const userQuery = `Analyze the student's current academic performance. 
+        Current Weighted GPA: ${currentGPA}
+        Total Credits: ${currentCredits}
+        Course History: ${courseListText}
+        
+        Based on this data, provide:
+        1. A summary of current performance.
+        2. 1-2 specific study strategy suggestions for improving low grades (C+ or below).
+        3. A suggested goal GPA for the next semester to aim for.
+        
+        Please respond in Indonesian.`;
+
+        const payload = {
+            contents: [{ parts: [{ text: userQuery }] }],
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+        };
+
+        try {
+            const response = await fetch(GEMINI_API_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            if (!response.ok) {
+                throw new Error(`Panggilan API gagal dengan status: ${response.status}`);
+            }
+
+            const result = await response.json();
+            const text = result.candidates?.[0]?.content?.parts?.[0]?.text || "Gagal menghasilkan analisis.";
+            
+            // Convert simple markdown in the response to HTML for styling
+            let formattedText = text
+                .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+                .replace(/^- (.*)$/gm, '<li>$1</li>') // Simple list conversion
+                .replace(/<br><br>/g, '<br>') // Clean up double breaks
+                .replace(/<br>/g, '<p>'); // Replace new lines with paragraph tags
+
+            analysisContainer.innerHTML = `<div class="p-4 bg-yellow-50 rounded-xl border border-yellow-200 text-gray-800">${formattedText}</div>`;
+
+        } catch (error) {
+            console.error("Gemini API Error:", error);
+            analysisContainer.innerHTML = '<p class="text-red-600 p-4">❌ Gagal terhubung ke layanan analisis. Harap periksa jaringan Anda dan coba lagi.</p>';
+        } finally {
+            analysisBtn.disabled = false;
+            analysisBtn.innerHTML = '✨ Analisis & Strategi IPK';
+        }
+    }
+
+
+    // --- Utility/Modal Functions (same as previous) ---
+
+    /**
+     * Displays a simple message box (used instead of alert()).
+     */
+    window.showMessageBox = function(message, type) {
+        const box = document.getElementById('message-box');
+        const text = document.getElementById('message-text');
+        
+        box.classList.remove('hidden', 'bg-green-500', 'bg-red-500', 'bg-blue-500');
+        box.classList.add('flex'); // Show the box
+
+        let bgColor = '';
+        if (type === 'success') bgColor = 'bg-green-500';
+        else if (type === 'error') bgColor = 'bg-red-500';
+        else bgColor = 'bg-blue-500';
+
+        box.classList.add(bgColor);
+        text.textContent = message;
+
+        // Automatically hide after 4 seconds
+        setTimeout(() => {
+            box.classList.add('hidden');
+        }, 4000);
+    }
+
+    /**
+     * Shows the custom confirmation modal.
+     */
+    window.showConfirmationModal = function(message, onConfirm) {
+        const modal = document.getElementById('confirmation-modal');
+        document.getElementById('confirmation-message').textContent = message;
+
+        // Set up the confirm button's action
+        const confirmBtn = document.getElementById('confirm-action-btn');
+        confirmBtn.onclick = () => {
+            onConfirm();
+            modal.classList.add('hidden');
+        };
+
+        // Set up the cancel button's action
+        document.getElementById('cancel-action-btn').onclick = () => {
+            modal.classList.add('hidden');
+        };
+
+        modal.classList.remove('hidden');
+    }
+
+
+    // --- Initialization ---
+
+    async function initFirebase() {
+        // Cek variabel global yang disediakan oleh lingkungan Canvas
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        if (Object.keys(firebaseConfig).length === 0) {
+            console.warn("Peringatan: Konfigurasi Firebase hilang. Fitur penyimpanan data dan ID pengguna akan dinonaktifkan. Data bersifat sementara.");
+            document.getElementById('user-id-display').textContent = 'Mode Lokal/Non-Persisten';
+            renderCourses();
+            // Set db and auth to null to indicate persistence is off
+            db = null;
+            auth = null;
+            userId = null;
+            return;
+        }
+
+        try {
+            // Konfigurasi ditemukan, lanjutkan inisialisasi Firebase
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            // Authentication
+            if (initialAuthToken) {
+                await signInWithCustomToken(auth, initialAuthToken);
+            } else {
+                await signInAnonymously(auth);
+            }
+
+            // Setelah terautentikasi, atur userId dan mulai mendengarkan data
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    userId = user.uid;
+                    listenForCourses();
+                } else {
+                    userId = null;
+                    courses = [];
+                    renderCourses();
+                }
+                document.getElementById('user-id-display').textContent = userId || 'N/A';
+            });
+            
+        } catch (error) {
+            console.error("Firebase initialization failed:", error);
+            showMessageBox("Koneksi database gagal. Data tidak akan disimpan.", 'error');
+            renderCourses();
+        }
+    }
+
+    // Initialize the app on page load
+    window.onload = function() {
+        initFirebase();
+    };
+
+</script>
+
+
+</head>
+<body class="min-h-screen p-4 sm:p-8">
+
+<!-- Confirmation Modal Structure (Hidden by default) -->
+<div id="confirmation-modal" class="hidden fixed inset-0 z-50 bg-gray-900 bg-opacity-75 flex items-center justify-center transition-opacity">
+    <div class="bg-white p-6 rounded-xl shadow-2xl max-w-sm w-full transform transition-all">
+        <h3 class="text-lg font-bold text-gray-900 mb-4">Konfirmasi Tindakan</h3>
+        <p id="confirmation-message" class="text-sm text-gray-600 mb-6"></p>
+        <div class="flex justify-end space-x-3">
+            <button id="cancel-action-btn" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300 transition duration-150 text-sm">Batal</button>
+            <button id="confirm-action-btn" class="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition duration-150 text-sm">Konfirmasi</button>
+        </div>
+    </div>
+</div>
+
+<!-- Message Box (Toast Notification Style) -->
+<div id="message-box" class="hidden fixed top-4 right-4 z-40 p-4 rounded-xl text-white shadow-lg items-center space-x-3 transition-opacity duration-300 ease-out">
+    <p id="message-text" class="font-medium"></p>
+</div>
+
+<!-- Main Content Container -->
+<div class="max-w-4xl mx-auto bg-white shadow-2xl rounded-2xl overflow-hidden">
+    
+    <!-- Header Section -->
+    <header class="p-6 sm:p-8 bg-blue-600 text-white">
+        <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight">Kalkulator IPK & Strategi Akademik</h1>
+        <p class="mt-1 text-blue-200">Lacak kemajuan akademik Anda dengan penyimpanan data persisten.</p>
+        <p class="mt-4 text-xs text-blue-300">ID Pengguna: <span id="user-id-display">Memuat...</span></p>
+    </header>
+
+    <!-- Current GPA Display -->
+    <div class="p-6 sm:p-8 border-b border-gray-100">
+        <h2 class="text-xl font-bold text-gray-700 mb-4">Status Keseluruhan</h2>
+        <div class="flex flex-col sm:flex-row gap-4">
+            
+            <!-- Total GPA Card -->
+            <div id="total-gpa-card" class="flex-1 p-6 rounded-xl shadow-md bg-gray-100 transition-colors duration-300">
+                <p class="text-sm font-medium text-gray-600">IPK Tertimbang Saat Ini</p>
+                <p id="total-gpa" class="text-5xl font-extrabold mt-1 text-gray-900">0.00</p>
+            </div>
+            
+            <!-- Total Credits Card -->
+            <div class="flex-1 p-6 rounded-xl shadow-md bg-gray-100">
+                <p class="text-sm font-medium text-gray-600">Total Kredit yang Diambil</p>
+                <p id="total-credits" class="text-5xl font-extrabold mt-1 text-gray-900">0.0</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- Gemini Strategy Section -->
+    <div class="p-6 sm:p-8 border-b border-gray-100 bg-gray-50">
+        <h2 class="text-xl font-bold text-gray-700 mb-4">Strategi Akademik</h2>
+        <button id="analysis-btn" onclick="generateAnalysis()" class="w-full flex items-center justify-center px-4 py-3 border border-transparent text-sm font-medium rounded-lg shadow-lg text-white bg-purple-600 hover:bg-purple-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-purple-500 transition duration-150">
+            ✨ Analisis & Strategi IPK
+        </button>
+        
+        <!-- Analysis Output Area -->
+        <div id="analysis-output" class="mt-4 text-sm">
+            <!-- LLM analysis results will appear here -->
+            <p class="text-gray-500 p-4 italic">Klik tombol di atas untuk mendapatkan saran akademik yang dipersonalisasi dari tutor AI kami.</p>
+        </div>
+    </div>
+
+    <!-- Add Course Form Section -->
+    <div class="p-6 sm:p-8 bg-white border-b border-gray-100">
+        <h2 class="text-xl font-bold text-gray-700 mb-4">Tambah Kursus Baru</h2>
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+            
+            <!-- Course Name Input -->
+            <div class="col-span-1 md:col-span-2">
+                <label for="course-name" class="block text-sm font-medium text-gray-700">Nama Kursus</label>
+                <input type="text" id="course-name" placeholder="misalnya, Kalkulus I" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm p-3 focus:ring-blue-500 focus:border-blue-500 border" />
+            </div>
+            
+            <!-- Credits Input -->
+            <div>
+                <label for="course-credits" class="block text-sm font-medium text-gray-700">Kredit</label>
+                <input type="number" id="course-credits" placeholder="misalnya, 3.0" min="0.5" step="0.5" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm p-3 focus:ring-blue-500 focus:border-blue-500 border" />
+            </div>
+            
+            <!-- Grade Select -->
+            <div>
+                <label for="course-grade" class="block text-sm font-medium text-gray-700">Nilai Huruf</label>
+                <select id="course-grade" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm p-3 focus:ring-blue-500 focus:border-blue-500 border appearance-none bg-white">
+                    <!-- Options populated from gradePointsMap keys -->
+                    <option value="A">A</option>
+                    <option value="A+">A+</option>
+                    <option value="A-">A-</option>
+                    <option value="B+">B+</option>
+                    <option value="B">B</option>
+                    <option value="B-">B-</option>
+                    <option value="C+">C+</option>
+                    <option value="C">C</option>
+                    <option value="C-">C-</option>
+                    <option value="D+">D+</option>
+                    <option value="D">D</option>
+                    <option value="F">F</option>
+                </select>
+            </div>
+            
+            <!-- Add Button -->
+            <button onclick="addCourse()" class="col-span-1 md:col-span-4 mt-2 w-full flex items-center justify-center px-4 py-3 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition duration-150">
+                Tambah Kursus
+            </button>
+        </div>
+    </div>
+    
+    <!-- Courses List Section -->
+    <div class="p-6 sm:p-8">
+        <div class="flex justify-between items-center mb-4">
+            <h2 class="text-xl font-bold text-gray-700">Riwayat Kursus</h2>
+            <button onclick="clearAll()" class="text-sm text-red-600 hover:text-red-800 font-medium transition duration-150 p-2 rounded-lg hover:bg-red-50">
+                Hapus Semua
+            </button>
+        </div>
+
+        <!-- Responsive Table Wrapper -->
+        <div class="overflow-x-auto rounded-lg shadow-lg border border-gray-200">
+            <table class="min-w-full divide-y divide-gray-200">
+                <thead class="bg-gray-100">
+                    <tr>
+                        <th scope="col" class="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">Nama Kursus</th>
+                        <th scope="col" class="px-6 py-3 text-center text-xs font-bold text-gray-600 uppercase tracking-wider">Kredit</th>
+                        <th scope="col" class="px-6 py-3 text-center text-xs font-bold text-gray-600 uppercase tracking-wider">Nilai</th>
+                        <th scope="col" class="px-6 py-3 text-center text-xs font-bold text-gray-600 uppercase tracking-wider">Poin</th>
+                        <th scope="col" class="px-6 py-3 text-center text-xs font-bold text-gray-600 uppercase tracking-wider">Total Poin</th>
+                        <th scope="col" class="px-6 py-3 text-right text-xs font-bold text-gray-600 uppercase tracking-wider">Tindakan</th>
+                    </tr>
+                </thead>
+                <tbody id="course-list" class="bg-white divide-y divide-gray-200">
+                    <!-- Course rows will be rendered here by JavaScript -->
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <footer class="p-6 text-center text-sm text-gray-500 border-t mt-4">
+        <p>Perhitungan IPK didasarkan pada skala 4.0 standar. Data disimpan menggunakan Firestore.</p>
+    </footer>
+
+</div>
+
+
+</body>
+</html>
